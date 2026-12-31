@@ -1,106 +1,51 @@
-// JavaScript mirror of net.proximustech.libertyflag.LibertyClient.
+// JavaScript client for the Liberty Flag HTTP API.
 //
-// The functional tests use this client to exercise the HTTP contract that the
-// real Java SDK has with the Liberty Flag API:
+// The functional tests use this client to exercise the HTTP contract:
 //   - POST <endpoint>/get-flags-config
 //   - headers Content-Type, X-Access-Token, X-Context-Key
 //   - body {} or { "data-pulse": { client_id, data_map } }
 //   - 60 second (configurable) local cache
 //   - string/numeric/boolean and conditioned boolean engine evaluation
 //
-// Keep the behaviour in this file aligned with LibertyClient.java and the
-// Engine*.java classes. It is not a production SDK; it is a test double that
-// fails loudly when the API contract consumed by the real SDK changes.
+// Keep the behaviour in this file aligned with the real SDK and API contract.
+// It is not a production SDK; it is a test double that fails loudly when the
+// API contract changes.
 
-import http from "k6/http";
-import { API_URL, CLIENT_ID, CONTEXT_KEY, READ_ACCESS_TOKEN } from "./config.js";
+import {
+  API_URL,
+  CLIENT_ID,
+  CONTEXT_KEY,
+  READ_ACCESS_TOKEN,
+} from "./config.js";
 
-const JAVA_INT_MIN = -2147483648;
-const JAVA_INT_MAX = 2147483647;
+const INT_MIN = -2147483648;
+const INT_MAX = 2147483647;
 
-function hasOwn(object, key) {
-  return Object.prototype.hasOwnProperty.call(object, key);
-}
-
-function setMapValue(map, key, value) {
-  Object.defineProperty(map, key, {
-    value: value,
+function setOwnProperty(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
     writable: true,
     enumerable: true,
     configurable: true,
   });
 }
 
-// Matches Java's Character.isWhitespace (used by String.strip()).
-function isJavaWhitespaceCode(code) {
-  return (
-    (code >= 0x09 && code <= 0x0d) ||
-    (code >= 0x1c && code <= 0x20) ||
-    code === 0x1680 ||
-    (code >= 0x2000 && code <= 0x2006) ||
-    (code >= 0x2008 && code <= 0x200a) ||
-    code === 0x2028 ||
-    code === 0x2029 ||
-    code === 0x205f ||
-    code === 0x3000
-  );
-}
+function parseInteger(value, trimInput) {
+  const raw = value === null || value === undefined ? null : String(value);
+  const text = raw === null ? null : trimInput ? raw.trim() : raw;
 
-function strip(value) {
-  const text = String(value);
-  let start = 0;
-  let end = text.length;
-
-  while (start < end && isJavaWhitespaceCode(text.charCodeAt(start))) {
-    start += 1;
-  }
-  while (end > start && isJavaWhitespaceCode(text.charCodeAt(end - 1))) {
-    end -= 1;
+  if (text === null || !/^[+-]?[0-9]+$/.test(text)) {
+    // Keep the legacy message text: it is surfaced in client error logs.
+    throw new RangeError(
+      `NumberFormatException: For input string: "${String(value)}"`,
+    );
   }
 
-  return text.slice(start, end);
-}
-
-// Matches Java's Object.toString()/JSONObject.toString() as used by the SDK.
-function javaToString(value) {
-  if (value === null || value === undefined) {
-    throw new Error("Cannot read properties of null (reading 'toString')");
-  }
-  if (typeof value === "object") {
-    return JSON.stringify(value);
-  }
-  return String(value);
-}
-
-function numberFormatException(value) {
-  const error = new Error(
-    'NumberFormatException: For input string: "' + String(value) + '"',
-  );
-  error.name = "NumberFormatException";
-  return error;
-}
-
-function parseJavaInteger(value, stripWhitespace) {
-  if (value === null || value === undefined) {
-    throw numberFormatException(value);
-  }
-
-  let text = typeof value === "string" ? value : String(value);
-  if (stripWhitespace) {
-    text = strip(text);
-  }
-
-  if (!/^[+-]?[0-9]+$/.test(text)) {
-    throw numberFormatException(value);
-  }
-
-  const parsed = Number(text);
-  if (
-    !Number.isFinite(parsed) ||
-    parsed < JAVA_INT_MIN ||
-    parsed > JAVA_INT_MAX
-  ) {
-    throw numberFormatException(value);
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isFinite(parsed) || parsed < INT_MIN || parsed > INT_MAX) {
+    throw new RangeError(
+      `NumberFormatException: For input string: "${String(value)}"`,
+    );
   }
 
   return parsed === 0 ? 0 : parsed;
@@ -108,55 +53,45 @@ function parseJavaInteger(value, stripWhitespace) {
 
 function getParameter(parameters, key) {
   if (parameters === null || parameters === undefined) {
-    throw new Error("Cannot read properties of null (reading '" + key + "')");
+    throw new TypeError(`Cannot read properties of null (reading '${key}')`);
   }
-  if (!hasOwn(parameters, key)) {
+  if (!Object.hasOwn(parameters, key)) {
     return null;
   }
-  const value = parameters[key];
-  return value === undefined ? null : value;
+  return parameters[key] ?? null;
 }
 
 function requireParameterString(parameters, key) {
-  return javaToString(getParameter(parameters, key));
-}
-
-function parseFlagConfiguration(configuration) {
-  if (typeof configuration === "string") {
-    return JSON.parse(configuration);
+  const value = getParameter(parameters, key);
+  if (value === null || value === undefined) {
+    throw new TypeError("Cannot read properties of null (reading 'toString')");
   }
-  return configuration;
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-function isParseException(error) {
-  return Boolean(error) && error.name === "SyntaxError";
-}
-
-function getDataValue(data, firstParameter) {
+function getDataValue(data, key) {
   if (data === null || data === undefined) {
-    throw new Error("Missing data map key: " + firstParameter);
+    throw new Error(`Missing data map key: ${key}`);
   }
-  if (!hasOwn(data, firstParameter)) {
+  if (!Object.hasOwn(data, key)) {
     return null;
   }
-  const value = data[firstParameter];
-  return value === undefined ? null : value;
+  return data[key] ?? null;
 }
 
-function getDataString(data, firstParameter) {
-  const value = getDataValue(data, firstParameter);
+function getDataString(data, key) {
+  const value = getDataValue(data, key);
   if (value === null) {
-    throw new Error("Missing data map key: " + firstParameter);
+    throw new Error(`Missing data map key: ${key}`);
   }
-  return javaToString(value);
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-// Matches Java String.split("\\|") (trailing empty strings are removed).
-function javaSplitPipe(value) {
+function splitPipe(value) {
   if (value === null || value === undefined) {
-    throw new Error("Cannot read properties of null (reading 'split')");
+    throw new TypeError("Cannot read properties of null (reading 'split')");
   }
-  const text = typeof value === "string" ? value : String(value);
+  const text = String(value);
   if (text.length === 0) {
     return [""];
   }
@@ -167,41 +102,35 @@ function javaSplitPipe(value) {
   return parts;
 }
 
-function castConditionString(value, fieldName) {
+function conditionString(value, fieldName) {
   if (value === null || value === undefined) {
     return null;
   }
   if (typeof value !== "string") {
-    const error = new Error(
-      "ClassCastException: " + fieldName + " is not a String",
-    );
-    error.name = "ClassCastException";
-    throw error;
+    throw new TypeError(`ClassCastException: ${fieldName} is not a String`);
   }
   return value;
 }
 
-// Applies one condition using the same branch structure as the Java engines.
-// Unknown operators intentionally leave the previous result untouched, just
-// like the if/else-if chain in the Java implementation.
 function applyCondition(condition, data, previousValue) {
-  const firstParameter = castConditionString(
+  const firstParameter = conditionString(
     condition.first_parameter,
     "first_parameter",
   );
-  const secondParameter = castConditionString(
+  const secondParameter = conditionString(
     condition.second_parameter,
     "second_parameter",
   );
-  const operator = castConditionString(
+  const operator = conditionString(
     condition.operator_parameter,
     "operator_parameter",
   );
 
   if (operator === null) {
-    throw new Error("Cannot read properties of null (reading 'equals')");
+    throw new TypeError("Cannot read properties of null (reading 'equals')");
   }
 
+  // Unknown operators leave the previous result unchanged.
   let conditionFulfilled = previousValue;
 
   if (operator === "equal") {
@@ -212,17 +141,16 @@ function applyCondition(condition, data, previousValue) {
       getDataString(data, firstParameter) !== secondParameter;
   } else if (operator === "greater_than") {
     conditionFulfilled =
-      parseJavaInteger(getDataString(data, firstParameter), false) >
-      parseJavaInteger(secondParameter, false);
+      parseInteger(getDataString(data, firstParameter), false) >
+      parseInteger(secondParameter, false);
   } else if (operator === "less_than") {
     conditionFulfilled =
-      parseJavaInteger(getDataString(data, firstParameter), false) <
-      parseJavaInteger(secondParameter, false);
+      parseInteger(getDataString(data, firstParameter), false) <
+      parseInteger(secondParameter, false);
   } else if (operator === "is_in") {
-    conditionFulfilled =
-      javaSplitPipe(secondParameter).indexOf(
-        getDataValue(data, firstParameter),
-      ) !== -1;
+    conditionFulfilled = splitPipe(secondParameter).includes(
+      getDataValue(data, firstParameter),
+    );
   }
 
   return conditionFulfilled;
@@ -231,45 +159,29 @@ function applyCondition(condition, data, previousValue) {
 function getConditions(parameters) {
   const conditions = getParameter(parameters, "conditions");
   if (conditions === null) {
-    throw new Error("Cannot read properties of null (reading 'iterator')");
+    throw new TypeError("Cannot read properties of null (reading 'iterator')");
   }
   if (!Array.isArray(conditions)) {
-    throw new Error("Flag conditions are not an array");
+    throw new TypeError("Flag conditions are not an array");
   }
   return conditions;
 }
 
-function getDefaultFlagValue(defaultFlagsValues, flagName) {
-  if (!hasOwn(defaultFlagsValues, flagName)) {
-    return null;
-  }
-  const value = defaultFlagsValues[flagName];
-  return value === undefined ? null : value;
-}
-
-function getCachedFlagConfiguration(flagsValuesCache, flagName) {
-  if (!hasOwn(flagsValuesCache, flagName)) {
-    return null;
-  }
-  const value = flagsValuesCache[flagName];
-  return value === undefined ? null : value;
-}
-
 export const EngineString = {
   getValue(parameters) {
-    return strip(requireParameterString(parameters, "value"));
+    return requireParameterString(parameters, "value").trim();
   },
 };
 
 export const EngineNumeric = {
   getValue(parameters) {
-    return parseJavaInteger(requireParameterString(parameters, "value"), true);
+    return parseInteger(requireParameterString(parameters, "value"), true);
   },
 };
 
 export const EngineBoolean = {
   getValue(parameters) {
-    return strip(requireParameterString(parameters, "value")) === "true";
+    return requireParameterString(parameters, "value").trim() === "true";
   },
 };
 
@@ -278,12 +190,8 @@ export const EngineBooleanConditionedTrue = {
     const conditions = getConditions(parameters);
     let conditionFulfilled = false;
 
-    for (let index = 0; index < conditions.length; index += 1) {
-      conditionFulfilled = applyCondition(
-        conditions[index],
-        data,
-        conditionFulfilled,
-      );
+    for (const condition of conditions) {
+      conditionFulfilled = applyCondition(condition, data, conditionFulfilled);
       if (!conditionFulfilled) {
         break;
       }
@@ -298,12 +206,8 @@ export const EngineBooleanConditionedFalse = {
     const conditions = getConditions(parameters);
     let conditionFulfilled = false;
 
-    for (let index = 0; index < conditions.length; index += 1) {
-      conditionFulfilled = applyCondition(
-        conditions[index],
-        data,
-        conditionFulfilled,
-      );
+    for (const condition of conditions) {
+      conditionFulfilled = applyCondition(condition, data, conditionFulfilled);
       if (!conditionFulfilled) {
         break;
       }
@@ -318,12 +222,8 @@ export const EngineBooleanConditionedOrTrue = {
     const conditions = getConditions(parameters);
     let conditionFulfilled = false;
 
-    for (let index = 0; index < conditions.length; index += 1) {
-      conditionFulfilled = applyCondition(
-        conditions[index],
-        data,
-        conditionFulfilled,
-      );
+    for (const condition of conditions) {
+      conditionFulfilled = applyCondition(condition, data, conditionFulfilled);
       if (conditionFulfilled) {
         break;
       }
@@ -338,12 +238,8 @@ export const EngineBooleanConditionedOrFalse = {
     const conditions = getConditions(parameters);
     let conditionFulfilled = false;
 
-    for (let index = 0; index < conditions.length; index += 1) {
-      conditionFulfilled = applyCondition(
-        conditions[index],
-        data,
-        conditionFulfilled,
-      );
+    for (const condition of conditions) {
+      conditionFulfilled = applyCondition(condition, data, conditionFulfilled);
       if (conditionFulfilled) {
         break;
       }
@@ -355,54 +251,35 @@ export const EngineBooleanConditionedOrFalse = {
 
 export class LibertyClient {
   constructor(options, ...positionalArgs) {
-    let settings;
+    const isPositional =
+      positionalArgs.length > 0 && typeof positionalArgs[0] === "string";
 
-    // Also accept the positional constructor used by LibertyClient.java:
-    // (logger, clientId, endpointUrl, accessToken, contextKey,
-    //  cacheSecondsTimeout, verboseErrorLog, sendDataPulse, defaultFlagsValues)
-    if (arguments.length >= 2 && typeof positionalArgs[0] === "string") {
-      settings = {
-        clientId: positionalArgs[0],
-        endpointUrl: positionalArgs[1],
-        accessToken: positionalArgs[2],
-        contextKey: positionalArgs[3],
-        cacheSecondsTimeout: positionalArgs[4],
-        verboseErrorLog: positionalArgs[5],
-        sendDataPulse: positionalArgs[6],
-        defaultFlagsValues: positionalArgs[7],
-      };
-    } else {
-      settings = options || {};
-    }
+    const settings = isPositional
+      ? {
+          // (logger, clientId, endpointUrl, accessToken, contextKey,
+          //  cacheSecondsTimeout, verboseErrorLog, sendDataPulse, defaultFlagsValues)
+          clientId: positionalArgs[0],
+          endpointUrl: positionalArgs[1],
+          accessToken: positionalArgs[2],
+          contextKey: positionalArgs[3],
+          cacheSecondsTimeout: positionalArgs[4],
+          verboseErrorLog: positionalArgs[5],
+          sendDataPulse: positionalArgs[6],
+          defaultFlagsValues: positionalArgs[7],
+        }
+      : options || {};
 
-    this.clientId =
-      settings.clientId === undefined || settings.clientId === null
-        ? CLIENT_ID
-        : settings.clientId;
-    this.endpointUrl = String(
-      settings.endpointUrl === undefined || settings.endpointUrl === null
-        ? API_URL
-        : settings.endpointUrl,
-    );
-    this.accessToken =
-      settings.accessToken === undefined || settings.accessToken === null
-        ? READ_ACCESS_TOKEN
-        : settings.accessToken;
-    this.contextKey =
-      settings.contextKey === undefined || settings.contextKey === null
-        ? CONTEXT_KEY
-        : settings.contextKey;
+    this.clientId = settings.clientId ?? CLIENT_ID;
+    this.endpointUrl = String(settings.endpointUrl ?? API_URL);
+    this.accessToken = settings.accessToken ?? READ_ACCESS_TOKEN;
+    this.contextKey = settings.contextKey ?? CONTEXT_KEY;
     this.cacheSecondsTimeout =
       settings.cacheSecondsTimeout === undefined
         ? 60
         : settings.cacheSecondsTimeout;
     this.verboseErrorLog = Boolean(settings.verboseErrorLog);
     this.sendDataPulse = Boolean(settings.sendDataPulse);
-    this.defaultFlagsValues =
-      settings.defaultFlagsValues === undefined ||
-      settings.defaultFlagsValues === null
-        ? {}
-        : settings.defaultFlagsValues;
+    this.defaultFlagsValues = settings.defaultFlagsValues ?? {};
     this.flagsValuesCache = {};
     this.data = {};
     this.cacheTimeStamp = 0;
@@ -415,71 +292,58 @@ export class LibertyClient {
     this.lastContextKey = null;
     this.lastResponse = null;
 
-    if (Object.keys(this.flagsValuesCache).length === 0) {
-      this.updateCache();
-    }
+    this.ready = this.updateCache();
   }
 
-  getStringFlagValue(flagName, defaultValueBackup) {
-    this.updateCache();
+  async getStringFlagValue(flagName, defaultValueBackup) {
+    await this.ready;
+    await this.updateCache();
 
-    let resultValue = getDefaultFlagValue(this.defaultFlagsValues, flagName);
+    let resultValue = Object.hasOwn(this.defaultFlagsValues, flagName)
+      ? (this.defaultFlagsValues[flagName] ?? null)
+      : null;
     if (resultValue === null) {
       this.logWarn(
-        "Default Value NOT set for Flag (" +
-          flagName +
-          "): . Registering default value from dafaultValueBackup.",
+        `Default Value NOT set for Flag (${flagName}): . Registering default value from dafaultValueBackup.`,
       );
-      setMapValue(this.defaultFlagsValues, flagName, defaultValueBackup);
+      setOwnProperty(this.defaultFlagsValues, flagName, defaultValueBackup);
       resultValue = defaultValueBackup;
     }
 
     try {
-      const flagConfigurationString = getCachedFlagConfiguration(
+      const flagConfigurationString = Object.hasOwn(
         this.flagsValuesCache,
         flagName,
-      );
+      )
+        ? (this.flagsValuesCache[flagName] ?? null)
+        : null;
       if (flagConfigurationString !== null) {
-        const flagConfiguration = parseFlagConfiguration(
-          flagConfigurationString,
-        );
-        const engine = javaToString(
-          flagConfiguration === null || flagConfiguration === undefined
-            ? null
-            : flagConfiguration.engine,
-        );
-        const engineParameters =
-          flagConfiguration.parameters === undefined
-            ? null
-            : flagConfiguration.parameters;
+        const flagConfiguration =
+          typeof flagConfigurationString === "string"
+            ? JSON.parse(flagConfigurationString)
+            : flagConfigurationString;
+        const engine = String(flagConfiguration?.engine);
+        const engineParameters = flagConfiguration?.parameters ?? null;
         if (engine === "string") {
           resultValue = EngineString.getValue(engineParameters);
         } else {
           this.logError(
-            "getStringFlagValue() Flag (" + flagName + ") engine type MISMATCH",
+            `getStringFlagValue() Flag (${flagName}) engine type MISMATCH`,
           );
         }
       } else {
         this.logWarn(
-          "getStringFlagValue() Flag (" +
-            flagName +
-            ") Remote Configuration NOT found ",
+          `getStringFlagValue() Flag (${flagName}) Remote Configuration NOT found `,
         );
       }
     } catch (error) {
-      if (isParseException(error)) {
+      if (error instanceof SyntaxError) {
         this.logError(
-          "getStringFlagValue() ParseException for Flag (" +
-            flagName +
-            "): " +
-            error.message,
+          `getStringFlagValue() ParseException for Flag (${flagName}): ${error.message}`,
         );
       } else {
         this.logError(
-          "getStringFlagValue() GeneralException for Flag (" +
-            flagName +
-            "): " +
-            error.message,
+          `getStringFlagValue() GeneralException for Flag (${flagName}): ${error.message}`,
         );
       }
       this.logStackTrace(error);
@@ -488,17 +352,18 @@ export class LibertyClient {
     return resultValue;
   }
 
-  getIntegerFlagValue(flagName, defaultValueBackup) {
-    this.updateCache();
+  async getIntegerFlagValue(flagName, defaultValueBackup) {
+    await this.ready;
+    await this.updateCache();
 
-    let defaultValue = getDefaultFlagValue(this.defaultFlagsValues, flagName);
+    let defaultValue = Object.hasOwn(this.defaultFlagsValues, flagName)
+      ? (this.defaultFlagsValues[flagName] ?? null)
+      : null;
     if (defaultValue === null) {
       this.logWarn(
-        "Default Value NOT set for Flag (" +
-          flagName +
-          "): Registering default value from dafaultValueBackup.",
+        `Default Value NOT set for Flag (${flagName}): Registering default value from dafaultValueBackup.`,
       );
-      setMapValue(
+      setOwnProperty(
         this.defaultFlagsValues,
         flagName,
         String(defaultValueBackup),
@@ -508,17 +373,15 @@ export class LibertyClient {
 
     let resultValue = null;
     try {
-      resultValue = parseJavaInteger(defaultValue, false);
+      resultValue = parseInteger(defaultValue, false);
     } catch (error) {
-      if (error.name !== "NumberFormatException") {
+      if (!(error instanceof RangeError)) {
         throw error;
       }
       this.logError(
-        "Using getIntegerFlagValue('" +
-          flagName +
-          "') to read a none Integer default flag value. Registering default value from dafaultValueBackup.",
+        `Using getIntegerFlagValue('${flagName}') to read a none Integer default flag value. Registering default value from dafaultValueBackup.`,
       );
-      setMapValue(
+      setOwnProperty(
         this.defaultFlagsValues,
         flagName,
         String(defaultValueBackup),
@@ -527,51 +390,39 @@ export class LibertyClient {
     }
 
     try {
-      const flagConfigurationString = getCachedFlagConfiguration(
+      const flagConfigurationString = Object.hasOwn(
         this.flagsValuesCache,
         flagName,
-      );
+      )
+        ? (this.flagsValuesCache[flagName] ?? null)
+        : null;
       if (flagConfigurationString !== null) {
-        const flagConfiguration = parseFlagConfiguration(
-          flagConfigurationString,
-        );
-        const engine = javaToString(
-          flagConfiguration === null || flagConfiguration === undefined
-            ? null
-            : flagConfiguration.engine,
-        );
-        const engineParameters =
-          flagConfiguration.parameters === undefined
-            ? null
-            : flagConfiguration.parameters;
+        const flagConfiguration =
+          typeof flagConfigurationString === "string"
+            ? JSON.parse(flagConfigurationString)
+            : flagConfigurationString;
+        const engine = String(flagConfiguration?.engine);
+        const engineParameters = flagConfiguration?.parameters ?? null;
         if (engine === "numeric") {
           resultValue = EngineNumeric.getValue(engineParameters);
         } else {
           this.logError(
-            "getIntegerFlagValue() Flag (" + flagName + ") engine type MISMATCH",
+            `getIntegerFlagValue() Flag (${flagName}) engine type MISMATCH`,
           );
         }
       } else {
         this.logWarn(
-          "getIntegerFlagValue() Flag (" +
-            flagName +
-            ") Remote Configuration NOT found ",
+          `getIntegerFlagValue() Flag (${flagName}) Remote Configuration NOT found `,
         );
       }
     } catch (error) {
-      if (isParseException(error)) {
+      if (error instanceof SyntaxError) {
         this.logError(
-          "getIntegerFlagValue() ParseException with Flag (" +
-            flagName +
-            "): " +
-            error.message,
+          `getIntegerFlagValue() ParseException with Flag (${flagName}): ${error.message}`,
         );
       } else {
         this.logError(
-          "getIntegerFlagValue() GeneralException with Flag (" +
-            flagName +
-            "): " +
-            error.message,
+          `getIntegerFlagValue() GeneralException with Flag (${flagName}): ${error.message}`,
         );
       }
       this.logStackTrace(error);
@@ -580,19 +431,20 @@ export class LibertyClient {
     return resultValue;
   }
 
-  booleanFlagIsTrue(flagName, defaultValueBackup, data) {
+  async booleanFlagIsTrue(flagName, defaultValueBackup, data) {
     const evaluationData = data === undefined ? {} : data;
     this.data = evaluationData;
-    this.updateCache();
+    await this.ready;
+    await this.updateCache();
 
-    let defaultValue = getDefaultFlagValue(this.defaultFlagsValues, flagName);
+    let defaultValue = Object.hasOwn(this.defaultFlagsValues, flagName)
+      ? (this.defaultFlagsValues[flagName] ?? null)
+      : null;
     if (defaultValue === null) {
       this.logWarn(
-        "Default Value NOT set for Flag (" +
-          flagName +
-          "): Registering default value from dafaultValueBackup.",
+        `Default Value NOT set for Flag (${flagName}): Registering default value from dafaultValueBackup.`,
       );
-      setMapValue(
+      setOwnProperty(
         this.defaultFlagsValues,
         flagName,
         String(defaultValueBackup),
@@ -605,11 +457,9 @@ export class LibertyClient {
       resultValue = true;
     } else if (defaultValue !== "0") {
       this.logError(
-        "Using booleanFlagIsTrue('" +
-          flagName +
-          "') to read a none 1 or 0 default flag value. Registering default value from dafaultValueBackup.",
+        `Using booleanFlagIsTrue('${flagName}') to read a none 1 or 0 default flag value. Registering default value from dafaultValueBackup.`,
       );
-      setMapValue(
+      setOwnProperty(
         this.defaultFlagsValues,
         flagName,
         String(defaultValueBackup),
@@ -620,23 +470,19 @@ export class LibertyClient {
     }
 
     try {
-      const flagConfigurationString = getCachedFlagConfiguration(
+      const flagConfigurationString = Object.hasOwn(
         this.flagsValuesCache,
         flagName,
-      );
+      )
+        ? (this.flagsValuesCache[flagName] ?? null)
+        : null;
       if (flagConfigurationString !== null) {
-        const flagConfiguration = parseFlagConfiguration(
-          flagConfigurationString,
-        );
-        const engine = javaToString(
-          flagConfiguration === null || flagConfiguration === undefined
-            ? null
-            : flagConfiguration.engine,
-        );
-        const engineParameters =
-          flagConfiguration.parameters === undefined
-            ? null
-            : flagConfiguration.parameters;
+        const flagConfiguration =
+          typeof flagConfigurationString === "string"
+            ? JSON.parse(flagConfigurationString)
+            : flagConfigurationString;
+        const engine = String(flagConfiguration?.engine);
+        const engineParameters = flagConfiguration?.parameters ?? null;
         if (engine === "boolean") {
           resultValue = EngineBoolean.getValue(engineParameters);
         } else if (engine === "boolean_conditioned_true") {
@@ -661,30 +507,22 @@ export class LibertyClient {
           );
         } else {
           this.logError(
-            "booleanFlagIsTrue() Flag (" + flagName + ") engine type MISMATCH",
+            `booleanFlagIsTrue() Flag (${flagName}) engine type MISMATCH`,
           );
         }
       } else {
         this.logWarn(
-          "booleanFlagIsTrue() Flag (" +
-            flagName +
-            ") Remote Configuration NOT found ",
+          `booleanFlagIsTrue() Flag (${flagName}) Remote Configuration NOT found `,
         );
       }
     } catch (error) {
-      if (isParseException(error)) {
+      if (error instanceof SyntaxError) {
         this.logError(
-          "booleanFlagIsTrue() ParseException with Flag (" +
-            flagName +
-            "): " +
-            error.message,
+          `booleanFlagIsTrue() ParseException with Flag (${flagName}): ${error.message}`,
         );
       } else {
         this.logError(
-          "booleanFlagIsTrue() GeneralException with Flag (" +
-            flagName +
-            "): " +
-            error.message,
+          `booleanFlagIsTrue() GeneralException with Flag (${flagName}): ${error.message}`,
         );
       }
       this.logStackTrace(error);
@@ -693,7 +531,7 @@ export class LibertyClient {
     return resultValue;
   }
 
-  updateCache() {
+  async updateCache() {
     const currentTimeStamp = Math.floor(Date.now() / 1000);
 
     if (currentTimeStamp - this.cacheTimeStamp > this.cacheSecondsTimeout) {
@@ -702,25 +540,16 @@ export class LibertyClient {
       try {
         const jsonDataPulse = {
           client_id: this.clientId,
-          data_map: {},
+          data_map: Object.fromEntries(Object.entries(this.data)),
         };
-        const keys = Object.keys(this.data);
-        for (let index = 0; index < keys.length; index += 1) {
-          setMapValue(
-            jsonDataPulse.data_map,
-            keys[index],
-            this.data[keys[index]],
-          );
-        }
         this.data = {};
 
-        const jsonBody = {};
-        if (this.sendDataPulse) {
-          jsonBody["data-pulse"] = jsonDataPulse;
-        }
+        const jsonBody = this.sendDataPulse
+          ? { "data-pulse": jsonDataPulse }
+          : {};
 
-        const httpResult = this.executePost(
-          this.endpointUrl + "/get-flags-config",
+        const httpResult = await this.executePost(
+          `${this.endpointUrl}/get-flags-config`,
           JSON.stringify(jsonBody),
         );
 
@@ -728,14 +557,20 @@ export class LibertyClient {
           const apiResponse = JSON.parse(httpResult);
           const flagsList = apiResponse.flags;
 
-          for (let index = 0; index < flagsList.length; index += 1) {
-            const flagValuePair = flagsList[index];
+          for (const flagValuePair of flagsList) {
             const flagName = flagValuePair.name;
-            const flagConfiguration = javaToString(
-              flagValuePair.configuration,
-            );
-            if (hasOwn(this.defaultFlagsValues, flagName)) {
-              setMapValue(
+            const configuration = flagValuePair.configuration;
+            if (configuration === null || configuration === undefined) {
+              throw new TypeError(
+                "Cannot read properties of null (reading 'toString')",
+              );
+            }
+            const flagConfiguration =
+              typeof configuration === "object"
+                ? JSON.stringify(configuration)
+                : String(configuration);
+            if (Object.hasOwn(this.defaultFlagsValues, flagName)) {
+              setOwnProperty(
                 this.flagsValuesCache,
                 flagName,
                 flagConfiguration,
@@ -744,69 +579,64 @@ export class LibertyClient {
           }
         }
       } catch (error) {
-        if (isParseException(error)) {
-          this.logError("updateCache() ParseException: " + error.message);
+        if (error instanceof SyntaxError) {
+          this.logError(`updateCache() ParseException: ${error.message}`);
         } else {
-          this.logWarn("updateCache(): GeneralException: " + error.message);
+          this.logWarn(`updateCache(): GeneralException: ${error.message}`);
         }
         this.logStackTrace(error);
       }
     }
   }
 
-  executePost(targetURL, body) {
+  async executePost(targetURL, body) {
     try {
-      const response = http.post(targetURL, body, {
+      const response = await fetch(targetURL, {
+        method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Access-Token": this.accessToken,
           "X-Context-Key": this.contextKey,
         },
-        tags: { sdk_call: "get-flags-config" },
+        body,
       });
+      const responseBody = await response.text();
 
       this.requestCount += 1;
       this.lastRequestUrl = targetURL;
       this.lastRequestBody = body;
       this.lastAccessToken = this.accessToken;
       this.lastContextKey = this.contextKey;
-      this.lastResponse = response;
+      this.lastResponse = { status: response.status, body: responseBody };
 
-      // HttpURLConnection.getInputStream() throws for non-2xx responses, which
-      // the real SDK catches and turns into a null response (defaults are used).
+      // Non-2xx responses are treated as failures, so defaults are used.
       if (response.status < 200 || response.status >= 300) {
         this.logError(
-          "executePost() GeneralException to " +
-            targetURL +
-            "): HTTP status " +
-            response.status,
+          `executePost() GeneralException to ${targetURL}): HTTP status ${response.status}`,
         );
         return null;
       }
 
-      return response.body;
+      return responseBody;
     } catch (error) {
       this.logError(
-        "executePost() GeneralException to " +
-          targetURL +
-          "): " +
-          error.message,
+        `executePost() GeneralException to ${targetURL}): ${error.message}`,
       );
       return null;
     }
   }
 
   logStackTrace(error) {
-    if (this.verboseErrorLog && error && error.stack) {
+    if (this.verboseErrorLog && error?.stack) {
       console.error(error.stack);
     }
   }
 
   logWarn(message) {
-    console.warn("[LibertyClient] " + message);
+    console.warn(`[LibertyClient] ${message}`);
   }
 
   logError(message) {
-    console.error("[LibertyClient] " + message);
+    console.error(`[LibertyClient] ${message}`);
   }
 }
